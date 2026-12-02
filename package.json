@@ -1,0 +1,15 @@
+{
+  "name": "zayro-bot",
+  "version": "3.16.0",
+  "private": true,
+  "description": "Bot trading otomatis zayro.trade (GIWA Sepolia testnet) - multi akun, farm poin, klaim misi, staking",
+  "scripts": {
+    "start": "node bot.js",
+    "seed": "node scripts/seed.js",
+    "add-key": "node scripts/add-key.js"
+  },
+  "dependencies": {
+    "ethers": "^6.13.0",
+    "playwright": "^1.48.0"
+  }
+}

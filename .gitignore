@@ -1,0 +1,12 @@
+# JANGAN commit: berisi seed phrase / private key
+config.json
+
+# data lokal bot
+zayro-profile-*/
+state-*.json
+trades-*.csv
+bot-run.log
+errors/
+STOP
+
+node_modules/
