@@ -1,10 +1,10 @@
-// bot.js v3.16 — deteksi rules.tradingPaused (poin trading dijeda zayro) + pembersih disk otomatis (cache profil, screenshot, log). Update = git pull manual.
+// bot.js v3.17 — v3.16 + lightMode: halaman diparkir saat tidak ada posisi (CPU turun drastis), animasi halaman dimatikan. Update = git pull manual.
 // Akun diatur di config.json lewat: npm run seed  dan  npm run add-key
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
 const { EmaCrossStrategy } = require('./strategy');
-const VERSION = 'v3.16';
+const VERSION = 'v3.17';
 
 const config = require('./config.json');
 const MARKET_COIN = { 'BTC-PERP': 'BTC', 'ETH-PERP': 'ETH', 'SOL-PERP': 'SOL', 'XRP-PERP': 'XRP' };
@@ -12,6 +12,9 @@ const COIN = MARKET_COIN[config.market] || 'BTC';
 // Mode 'points' (default): farm poin dari hasil realised, rugi harian tidak menghentikan akun.
 // Set "mode": "pnl" di config.json untuk perilaku lama (stop di maxDailyLossUsd).
 const FARM = config.mode !== 'pnl';
+// lightMode (default ON): parkir halaman di about:blank saat tidak ada posisi — chart live zayro makan CPU besar.
+// Set "lightMode": false di config.json untuk perilaku lama (selalu di halaman trade).
+const LIGHT = config.lightMode !== false;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 fs.mkdirSync(path.join(__dirname, 'errors'), { recursive: true });
@@ -352,7 +355,7 @@ function render(price, runners, signalInfo) {
       posTxt = C.dim + '— tidak ada' + C.x;
     }
     const pnl = st.pnlToday || 0;
-    W.push(' ' + C.bold + (r.acc.name + '').padEnd(10) + C.x + (r.connected ? C.g + 'AKTIF' + C.x : C.r + 'MATI ' + C.x) +
+    W.push(' ' + C.bold + (r.acc.name + '').padEnd(10) + C.x + (r.connected ? C.g + 'AKTIF' + C.x : C.r + 'MATI ' + C.x) + (r.parked ? C.dim + ' [parkir]' + C.x : '') +
       ' · ' + posTxt + ' · hari ini: ' + (pnl >= 0 ? C.g : C.r) + fmt$(pnl) + C.x + C.dim + ' dari ' + (st.tradesToday || 0) + ' trade' + C.x +
       ' · poin: ' + C.bold + (st.points ?? '—') + C.x + (r.tradingPaused ? C.r + ' [poin trading DIJEDA zayro]' + C.x : '') + (st.stakedZayro ? C.dim + ' · stake ' + st.stakedZayro + ' ZAYRO' + C.x : ''));
     W.push(...lastTrades(r.tradesFile, 2));
@@ -433,13 +436,46 @@ async function clickClaimsInCard(card) {
   return clicked;
 }
 
-async function backToTrade(r) {
+// matikan animasi/CSS transition halaman supaya render CPU turun (chart tetap jalan, tapi UI jadi ringan)
+async function tamePage(page) {
+  try { await page.emulateMedia({ reducedMotion: 'reduce' }); } catch (e) {}
+  try {
+    await page.addStyleTag({ content: '*,*::before,*::after{animation:none!important;transition:none!important}' });
+  } catch (e) {}
+}
+
+// parkir halaman: about:blank = nyaris 0% CPU, dipakai saat tidak ada posisi
+async function parkPage(r) {
+  if (r.parked) return;
+  try { await r.page.goto('about:blank'); } catch (e) {}
+  r.parked = true;
+}
+
+// balik ke halaman trade (dipanggil saat butuh buka/tutup posisi)
+async function goTrade(r) {
   try {
     await r.page.goto('https://zayro.trade/trade', { waitUntil: 'domcontentloaded' });
     await sleep(4000);
     await ensureConnected(r.page, r.acc.name);
     try { await clickButton(r.page, [config.market]); } catch (e) {}
+    await tamePage(r.page);
   } catch (e) {}
+  r.parked = false;
+  r.lastReload = Date.now();
+  r.lastSync = 0;
+  r.lastConnCheck = 0;
+}
+
+async function backToTrade(r) {
+  if (LIGHT && !r.state.position) { await parkPage(r); return; }
+  try {
+    await r.page.goto('https://zayro.trade/trade', { waitUntil: 'domcontentloaded' });
+    await sleep(4000);
+    await ensureConnected(r.page, r.acc.name);
+    try { await clickButton(r.page, [config.market]); } catch (e) {}
+    await tamePage(r.page);
+  } catch (e) {}
+  r.parked = false;
 }
 
 async function pointsPass(r) {
@@ -600,7 +636,7 @@ function selfUpdateNotice(remote) {
       const context = await chromium.launchPersistentContext(profileDir, {
         headless: config.headless,
         viewport: { width: 1280, height: 900 },
-        args: ['--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage', '--disable-gpu', '--disable-software-rasterizer', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--mute-audio'],
+        args: ['--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage', '--disable-gpu', '--disable-software-rasterizer', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--mute-audio', '--force-prefers-reduced-motion'],
       });
       const page = context.pages()[0] || (await context.newPage());
       try {
@@ -615,13 +651,14 @@ function selfUpdateNotice(remote) {
       await sleep(4000);
       const connected = await ensureConnected(page, acc.name);
       if (connected) { try { await clickButton(page, [config.market]); } catch (e) {} }
+      await tamePage(page);
       pushEvent('[' + acc.name + '] ' + (connected ? C.g + 'wallet terhubung ' + wallet.address : C.r + 'wallet GAGAL terhubung') + C.x);
       let st = null;
       try { st = JSON.parse(fs.readFileSync(path.join(__dirname, 'state-' + acc.name + '.json'), 'utf8')); } catch (e) {}
       const state = st || { position: null, dayLoss: 0, pnlToday: 0, tradesToday: 0, day: '' };
       if (state.day !== today) { state.day = today; state.dayLoss = 0; state.pnlToday = 0; state.tradesToday = 0; }
       runners.push({
-        acc, wallet, context, page, connected, state,
+        acc, wallet, context, page, connected, state, parked: false,
         strategy: new EmaCrossStrategy(config),
         stateFile: path.join(__dirname, 'state-' + acc.name + '.json'),
         tradesFile: path.join(__dirname, 'trades-' + acc.name + '.csv'),
@@ -661,21 +698,25 @@ function selfUpdateNotice(remote) {
         const saveS = () => fs.writeFileSync(r.stateFile, JSON.stringify(r.state, null, 2));
         if (!r.connected) continue;
         try {
-          // reload berkala supaya halaman tidak basi (maintenance/stuck)
-          if (!r.lastReload) r.lastReload = Date.now();
-          if (Date.now() - r.lastReload > RELOAD_EVERY_MS) {
-            r.lastReload = Date.now();
-            pushEvent(C.y + '[' + r.acc.name + '] Reload halaman berkala' + C.x);
-            try {
-              await r.page.reload({ waitUntil: 'domcontentloaded' });
-              await sleep(4000);
-              await ensureConnected(r.page, r.acc.name);
-              try { await clickButton(r.page, [config.market]); } catch (e) {}
-            } catch (e) { pushEvent(C.r + '[' + r.acc.name + '] Reload gagal: ' + e.message.slice(0, 80) + C.x); }
+          // reload berkala supaya halaman tidak basi (maintenance/stuck) — skip saat parkir
+          if (!r.parked) {
+            if (!r.lastReload) r.lastReload = Date.now();
+            if (Date.now() - r.lastReload > RELOAD_EVERY_MS) {
+              r.lastReload = Date.now();
+              pushEvent(C.y + '[' + r.acc.name + '] Reload halaman berkala' + C.x);
+              try {
+                await r.page.reload({ waitUntil: 'domcontentloaded' });
+                await sleep(4000);
+                await ensureConnected(r.page, r.acc.name);
+                try { await clickButton(r.page, [config.market]); } catch (e) {}
+                await tamePage(r.page);
+              } catch (e) { pushEvent(C.r + '[' + r.acc.name + '] Reload gagal: ' + e.message.slice(0, 80) + C.x); }
+            }
           }
-          // sinkron posisi dengan UI (auto-recovery)
-          if (!r.lastSync) r.lastSync = 0;
-          if (Date.now() - r.lastSync > SYNC_EVERY_MS) {
+          // sinkron posisi dengan UI (auto-recovery) — hanya saat di halaman trade
+          if (!r.parked) {
+            if (!r.lastSync) r.lastSync = 0;
+            if (Date.now() - r.lastSync > SYNC_EVERY_MS) {
             r.lastSync = Date.now();
             const uiCount = await countOpenPositions(r.page);
             if (uiCount === 0 && r.state.position) {
@@ -693,8 +734,9 @@ function selfUpdateNotice(remote) {
               r.adoptSeen = 0;
             }
           }
-          // cek wallet nyambung tiap menit; kalau lepas (form "Connect wallet") reconnect otomatis
-          if (!r.lastConnCheck || Date.now() - r.lastConnCheck > SYNC_EVERY_MS) {
+          }
+          // cek wallet nyambung tiap menit; kalau lepas (form "Connect wallet") reconnect otomatis — skip saat parkir
+          if (!r.parked && (!r.lastConnCheck || Date.now() - r.lastConnCheck > SYNC_EVERY_MS)) {
             r.lastConnCheck = Date.now();
             if (!(await checkWalletConnected(r.page))) {
               pushEvent(C.y + '[' + r.acc.name + '] Wallet lepas — reconnect otomatis' + C.x);
@@ -720,11 +762,13 @@ function selfUpdateNotice(remote) {
           }
           if (r.tradingPaused && !r.state.position) {
             signalInfo = 'poin trading dijeda zayro';
+            if (LIGHT && !r.parked) { await parkPage(r); pushEvent(C.dim + '[' + r.acc.name + '] Tidak ada posisi + poin dijeda — halaman diparkir (hemat CPU)' + C.x); }
             continue;
           }
           const signal = r.strategy.update(price);
           signalInfo = (signal.reason || signal.signal) + (r.strategy.tickMode ? ' [mode tick]' : '');
           if (r.state.position) {
+            if (r.parked) await goTrade(r);
             const exit = r.strategy.checkExit(r.state.position, price);
             let uiCount = null;
             try { uiCount = await countOpenPositions(r.page); } catch (e) {}
@@ -734,7 +778,7 @@ function selfUpdateNotice(remote) {
             } else if (exit) {
               const pnlPct = exit.movePct * config.leverage;
               pushEvent(C.b + '[' + r.acc.name + '] KELUAR: ' + exit.reason + C.x + ' · ' + (pnlPct >= 0 ? C.g : C.r) + pnlPct.toFixed(2) + '% modal' + C.x);
-              if (config.dryRun) { r.state.position = null; saveS(); }
+              if (config.dryRun) { r.state.position = null; saveS(); if (LIGHT) await parkPage(r); }
               else {
                 await closePosition(r.page);
                 await sleep(6000);
@@ -746,6 +790,7 @@ function selfUpdateNotice(remote) {
                 fs.appendFileSync(r.tradesFile, [new Date().toISOString(), config.market, r.state.position.side, r.state.position.entry.toFixed(2), exitPrice.toFixed(2), exit.movePct.toFixed(3) + '%', exit.reason, pnlUsd.toFixed(2)].join(',') + '\n');
                 pushEvent((pnlUsd >= 0 ? C.g : C.r) + '[' + r.acc.name + '] POSISI DITUTUP · ' + (pnlUsd >= 0 ? '+' : '') + '$' + pnlUsd.toFixed(2) + ' · total hari ini: ' + fmt$(r.state.pnlToday) + C.x);
                 r.state.position = null; saveS();
+                if (LIGHT) await parkPage(r);
                 if (!FARM && r.state.dayLoss >= config.maxDailyLossUsd) {
                   pushEvent(C.r + '[' + r.acc.name + '] BATAS RUGI HARIAN TERCAPAI — akun berhenti hari ini' + C.x);
                   r.connected = false;
@@ -760,6 +805,7 @@ function selfUpdateNotice(remote) {
             pushEvent((lng ? C.g : C.r) + '[' + r.acc.name + '] ' + (lng ? '^ SINYAL LONG' : 'v SINYAL SHORT') + ' @ ' + fmt$(price) + ' · ' + signal.reason + C.x);
             if (config.dryRun) { pushEvent(C.dim + '[DRY RUN] tidak membuka posisi' + C.x); }
             else {
+              if (r.parked) await goTrade(r);
               const usedMargin = await openPosition(r.page, signal.signal, r.acc.name);
               await sleep(6000);
               const uiCount = await countOpenPositions(r.page);
@@ -769,6 +815,7 @@ function selfUpdateNotice(remote) {
                 pushEvent(C.g + '[' + r.acc.name + '] POSISI TERBUKA ' + signal.signal.toUpperCase() + ' @ ' + fmt$(price) + C.x);
               } else {
                 pushEvent(C.r + '[' + r.acc.name + '] Order tidak terisi (margin kosong? lihat errors/)' + C.x);
+                if (LIGHT) await parkPage(r);
               }
             }
           }
