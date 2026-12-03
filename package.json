@@ -1,6 +1,6 @@
 {
   "name": "zayro-bot",
-  "version": "3.17.0",
+  "version": "3.18.0",
   "private": true,
   "description": "Bot trading otomatis zayro.trade (GIWA Sepolia testnet) - multi akun, farm poin, klaim misi, staking",
   "scripts": {

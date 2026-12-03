@@ -1,10 +1,10 @@
-// bot.js v3.17 — v3.16 + lightMode: halaman diparkir saat tidak ada posisi (CPU turun drastis), animasi halaman dimatikan. Update = git pull manual.
+// bot.js v3.18 — v3.17 + verifikasi klaim misi via API (kalau zayro tidak mencatat klaim, bot bilang jelas + screenshot bukti) + konfirmasi modal klaim + log tombol kartu misi. Update = git pull manual.
 // Akun diatur di config.json lewat: npm run seed  dan  npm run add-key
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
 const { EmaCrossStrategy } = require('./strategy');
-const VERSION = 'v3.17';
+const VERSION = 'v3.18';
 
 const config = require('./config.json');
 const MARKET_COIN = { 'BTC-PERP': 'BTC', 'ETH-PERP': 'ETH', 'SOL-PERP': 'SOL', 'XRP-PERP': 'XRP' };
@@ -421,6 +421,12 @@ async function clickClaimsInCard(card) {
         await btn.click({ timeout: 3000 });
         clicked.push(label);
         await sleep(4000);
+        // beberapa klaim membuka modal konfirmasi — coba tekan tombolnya
+        try {
+          const pg = card.page();
+          const conf = pg.getByRole('button', { name: /^(confirm|submit|yes|ok|got it|continue|lanjut)$/i }).first();
+          if (await conf.count()) { await conf.click({ timeout: 2500 }); await sleep(2500); }
+        } catch (e) {}
         continue;
       }
       const link = card.locator('a').filter({ hasText: /^open x$/i }).first();
@@ -495,6 +501,32 @@ async function pointsPass(r) {
       for (const label of got) {
         clicked++;
         pushEvent(C.g + '[' + r.acc.name + '] Misi diklaim (' + (title || '?') + '): ' + label + C.x);
+      }
+      if (!got.length) {
+        try {
+          const btns = card.locator('button');
+          const m = Math.min(await btns.count(), 4);
+          const texts = [];
+          for (let k = 0; k < m; k++) { try { texts.push((await btns.nth(k).innerText()).trim().replace(/\s+/g, ' ').slice(0, 30)); } catch (e) {} }
+          if (texts.length) pushEvent(C.dim + '[' + r.acc.name + '] Kartu "' + (title || '?') + '" tanpa tombol klaim — tombol: ' + texts.join(' | ') + C.x);
+        } catch (e) {}
+      }
+    }
+    // verifikasi via API: kalau misi harian masih belum tercatat setelah klik, ulangi sekali lalu laporkan jelas
+    const info0 = await fetchPoints(r.wallet.address);
+    if (info0 && (!info0.checkinDone || !info0.stakedDone)) {
+      pushEvent(C.y + '[' + r.acc.name + '] Check-in/staked belum tercatat di zayro — coba klik ulang' + C.x);
+      for (let i = 0; i < n; i++) {
+        try {
+          const got2 = await clickClaimsInCard(cards.nth(i));
+          for (const label of got2) pushEvent(C.g + '[' + r.acc.name + '] Misi diklaim (ulang): ' + label + C.x);
+        } catch (e) {}
+      }
+      await sleep(3000);
+      const info1 = await fetchPoints(r.wallet.address);
+      if (info1 && (!info1.checkinDone || !info1.stakedDone)) {
+        pushEvent(C.r + '[' + r.acc.name + '] KLAIM TIDAK TERCATAT di zayro (check-in: ' + (info1.checkinDone ? 'sudah' : 'belum') + ', staked: ' + (info1.stakedDone ? 'sudah' : 'belum') + ') — kemungkinan gangguan di sisi zayro, bukan bot. Bukti: errors/' + C.x);
+        await saveDebug(r.page, 'claim-gagal-' + r.acc.name);
       }
     }
     // laporan bug otomatis, sekali per akun (misi "Report a bug", 5000 poin saat dikonfirmasi tim)
